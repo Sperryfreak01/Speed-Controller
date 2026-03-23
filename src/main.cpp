@@ -11,29 +11,18 @@
 **    3. If the program upload fails, you can try: press and hold the RESET button of UNO, and then click upload, and when the arduino displays "uploading", quickly release the button
 **********************************************************/
 
-#include <WiFi.h>
-#include <PubSubClient.h>
+#include <Arduino.h>
 
 // ====================================================================================
 // CONFIGURATION
 // ====================================================================================
 
-// Wi-Fi and MQTT Configuration
-const char* ssid = "fringeclass";                      // WiFi SSID
-const char* password = "reasonwillprevail";             // WiFi password
-const char* mqtt_username = "kb2G6kXGEfyErkMpCWG7";     // MQTT username
-const char* mqtt_password = "kb2G6kXGEfyErkMpCWG7";     // MQTT password
-const char* mqttServer = "192.168.2.9";                // MQTT broker address
-const int mqttPort = 1883;                             // MQTT port (default: 1883)
-const char* mqttTopic = "speedo/target";               // MQTT topic to subscribe to
-const char* mqttSpeedTopic = "speedo/speed";           // MQTT topic to publish measured speed
-
-// Pin Definitions
-#define RX_PIN 33               // RS485 receive pin (GPIO33)
-#define TX_PIN 27               // RS485 transmit pin (GPIO27)
-#define RE_PIN 15               // RS485 direction control pin (GPIO15)
-#define FREQ_INPUT_PIN A4       // Speed sensor input pin (GPIO36 on Huzzah32 v2)
-#define FREQ_OUTPUT_PIN A5      // Frequency detection output pin (GPIO4 on Huzzah32 v2)
+// Pin Definitions for Wemos D1 ESP32
+#define RX_PIN 16               // RS485 receive pin (GPIO16 - RX2)
+#define TX_PIN 17               // RS485 transmit pin (GPIO17 - TX2)
+#define RE_PIN 5                // RS485 direction control pin (GPIO5 - D1)
+#define FREQ_INPUT_PIN 36       // Speed sensor input pin (GPIO36 - A0)
+#define FREQ_OUTPUT_PIN 4       // Frequency detection output pin (GPIO4 - D2)
 
 // Motor Control Constants
 const uint16_t MAX_MOTOR_SPEED = 3000;                // Maximum motor speed units
@@ -51,10 +40,6 @@ const float FREQ_TO_MOTOR_FACTOR = 1.875;             // Frequency to motor spee
 // GLOBAL VARIABLES
 // ====================================================================================
 
-// MQTT and WiFi clients
-WiFiClient espClient;
-PubSubClient client(espClient);
-
 // Motor control variables
 uint16_t motorSpeed = 1000;                           // Current motor speed
 uint16_t runSpeed = 1000;                             // Motor running speed
@@ -71,7 +56,6 @@ volatile unsigned long pulseCount1Hz = 0;             // Pulse counter (interrup
 unsigned long lastFreq1HzMeasurement = 0;            // Last frequency measurement timestamp
 unsigned long lastFreqDisplay = 0;                   // Last display update timestamp
 float accurate1HzFrequency = 0.0;                    // Measured frequency in Hz
-float previousSpeedMPH = -1.0;                       // Previous speed for change detection
 
 // Hardware serial for motor communication
 HardwareSerial motorSerial(2);
@@ -85,9 +69,7 @@ void speedModeRun(uint8_t slaveAddr, uint8_t dir, uint16_t speed, uint8_t acc);
 uint8_t waitingForACK(uint8_t len);
 void IRAM_ATTR pulseCounter();
 void measureFrequency();
-void callback(char* topic, byte* payload, unsigned int length);
-void setupWiFi();
-void reconnect();
+void handleTargetSpeedCommand(float targetMPH);
 
 // ====================================================================================
 // INTERRUPT SERVICE ROUTINES
@@ -136,26 +118,11 @@ void measureFrequency() {
     // Display frequency at 4Hz (every 250ms)
     if (currentTime - lastFreqDisplay >= FREQ_DISPLAY_INTERVAL) {
         float speedMPH = accurate1HzFrequency / HZ_TO_MPH_FACTOR;
-        float roundedSpeedMPH = round(speedMPH);
-        
-        // Check if speed has changed and publish to MQTT
-        if (roundedSpeedMPH != previousSpeedMPH) {
-            // Publish measured speed to MQTT
-            String speedString = String((int)roundedSpeedMPH);
-            client.publish(mqttSpeedTopic, speedString.c_str());
-            
-            Serial.print("Published speed to MQTT: ");
-            Serial.print((int)roundedSpeedMPH);
-            Serial.println(" MPH");
-            
-            previousSpeedMPH = roundedSpeedMPH;
-        }
-        
         // Display current status
         Serial.print("Frequency: ");
         Serial.print(accurate1HzFrequency, 1);
         Serial.print(" Hz | Speed: ");
-        Serial.print((int)roundedSpeedMPH);
+        Serial.print((int)round(speedMPH));
         Serial.print(" MPH | Motor Speed: ");
         Serial.println(lastMotorSpeedSent);
         
@@ -164,37 +131,19 @@ void measureFrequency() {
 }
 
 // ====================================================================================
-// MQTT MESSAGE HANDLING
+// COMMAND HANDLING
 // ====================================================================================
 
 /**
- * @brief Handles incoming MQTT messages for speed control
- * @param topic MQTT topic
- * @param payload Message payload
- * @param length Payload length
+ * @brief Handles target speed commands
+ * @param targetMPH Target speed in MPH
  */
-void callback(char* topic, byte* payload, unsigned int length) {
-    String message;
-    for (int i = 0; i < length; i++) {
-        message += (char)payload[i];
-    }
-
-    Serial.print("Message received on topic ");
-    Serial.print(topic);
-    Serial.print(": ");
-    Serial.println(message);
-
-    // Convert the message to a float for MPH input
-    float targetMPH = message.toFloat();
+void handleTargetSpeedCommand(float targetMPH) {
     if (targetMPH >= 0.0 && targetMPH <= MAX_MPH) {
         // Convert MPH to frequency (Hz)
         float targetFrequency = targetMPH * HZ_TO_MPH_FACTOR;
-        Serial.println("Target MPH: " + String(targetMPH, 1) + 
-                      " | Target Frequency: " + String(targetFrequency, 1) + " Hz");
         
         // Convert frequency to motor speed units
-        // System: 1 motor rev = 2 sensor revs = 32 pulses
-        // Motor RPM needed = (target_frequency_Hz × 60) ÷ 32 = target_frequency × 1.875
         float motorSpeedFloat = targetFrequency * FREQ_TO_MOTOR_FACTOR;
         motorSpeed = (uint16_t)motorSpeedFloat;
         
@@ -219,50 +168,6 @@ void callback(char* topic, byte* payload, unsigned int length) {
 }
 
 // ====================================================================================
-// NETWORK FUNCTIONS
-// ====================================================================================
-
-/**
- * @brief Establishes WiFi connection
- */
-void setupWiFi() {
-    delay(10);
-    Serial.println();
-    Serial.print("Connecting to ");
-    Serial.println(ssid);
-
-    WiFi.begin(ssid, password);
-
-    while (WiFi.status() != WL_CONNECTED) {
-        delay(500);
-        Serial.print(".");
-    }
-
-    Serial.println("");
-    Serial.println("WiFi connected");
-    Serial.println("IP address: ");
-    Serial.println(WiFi.localIP());
-}
-
-/**
- * @brief Reconnects to MQTT broker
- */
-void reconnect() {
-    while (!client.connected()) {
-        Serial.print("Attempting MQTT connection...");
-        if (client.connect("ESP8266Client", mqtt_username, mqtt_password)) {
-            Serial.println("connected");
-            client.subscribe(mqttTopic);
-        } else {
-            Serial.print("failed, rc=");
-            Serial.print(client.state());
-            Serial.println(" try again in 5 seconds");
-            delay(5000);
-        }
-    }
-}
-
-// ====================================================================================
 // SETUP FUNCTION
 // ====================================================================================
 
@@ -274,9 +179,9 @@ void setup() {
     }
     delay(3000);
     
-    // Initialize LED
-    pinMode(LED_BUILTIN, OUTPUT);
-    digitalWrite(LED_BUILTIN, LOW);
+    // Initialize LED (Wemos D1 ESP32 uses GPIO2)
+    pinMode(2, OUTPUT);
+    digitalWrite(2, LOW);
     
     // Initialize RS485 communication
     pinMode(RE_PIN, OUTPUT);
@@ -294,24 +199,8 @@ void setup() {
     lastFreq1HzMeasurement = millis();
     
     Serial.println("ESP32 Motor Speed Controller initialized.");
-    
-    // Initialize Wi-Fi and MQTT
-    setupWiFi();
-    client.setServer(mqttServer, mqttPort);
-    client.setCallback(callback);
-    
-    // Connect to MQTT broker
-    if (client.connect("motorESP", mqtt_username, mqtt_password)) {
-        Serial.println("Connected to MQTT broker");
-        client.subscribe(mqttTopic);
-        Serial.println("Subscribed to topic: " + String(mqttTopic));
-    } else {
-        Serial.println("Failed to connect to MQTT broker");
-        return;
-    }
-    
     Serial.println("Motor Serial communication initialized.");
-    Serial.println("Waiting for MQTT messages to control motor speed...");
+    Serial.println("Waiting for serial input to control motor speed...");
 }
 
 
@@ -320,18 +209,11 @@ void setup() {
 // ====================================================================================
 
 void loop() {
-    // Maintain MQTT connection
-    if (!client.connected()) {
-        Serial.print("Reconnecting to MQTT...");
-        reconnect();
-    }
-    client.loop();
-
     // Measure frequency and update display
     measureFrequency();
 
     // Toggle built-in LED to indicate system is running
-    digitalWrite(LED_BUILTIN, digitalRead(LED_BUILTIN) ^ 1);
+    digitalWrite(2, digitalRead(2) ^ 1);
     
     // Handle serial input for manual speed control
     if (Serial.available() > 0) {
@@ -339,27 +221,7 @@ void loop() {
         float targetMPH = input.toFloat();
 
         if (targetMPH >= 0.0 && targetMPH <= MAX_MPH) {
-            // Convert MPH to frequency (Hz)
-            float targetFrequency = targetMPH * HZ_TO_MPH_FACTOR;
-            
-            // Convert frequency to motor speed units
-            float motorSpeedFloat = targetFrequency * FREQ_TO_MOTOR_FACTOR;
-            runSpeed = (uint16_t)motorSpeedFloat;
-            
-            // Clamp to valid motor speed range
-            if (runSpeed > MAX_MOTOR_SPEED) {
-                runSpeed = MAX_MOTOR_SPEED;
-            }
-            
-            Serial.print("Target MPH: ");
-            Serial.print(targetMPH, 1);
-            Serial.print(" | Target Frequency: ");
-            Serial.print(targetFrequency, 1);
-            Serial.print(" Hz | Motor Speed: ");
-            Serial.println(runSpeed);
-            
-            lastMotorSpeedSent = runSpeed;
-            speedModeRun(1, runDir, runSpeed, 250);
+            handleTargetSpeedCommand(targetMPH);
         } else {
             Serial.println("Invalid speed. Please enter a value between 0.0 and " + 
                           String(MAX_MPH, 1) + " MPH.");
